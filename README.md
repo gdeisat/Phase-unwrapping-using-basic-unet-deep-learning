@@ -4,7 +4,7 @@ https://github.com/zhoulifan/InSAR-DLPU.
 The Root Mean Square Error (RMSE) values reported for different phase-unwrapping methods on the InSAR-DLPU dataset are presented below.
     
 RMSE Benchmark Results in Ascending Order
-Baseline UNet, RMSE = 5.90 posted in this repository  
+Baseline UNet, RMSE = 6.26 posted in this repository  
 MoDL-MBPU, RMSE = 6.81  
 ResUCTransNet, RMSE = 8.863  
 Res_UNet, RMSE = 9.17  
