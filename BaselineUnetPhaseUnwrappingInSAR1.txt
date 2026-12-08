@@ -1,0 +1,1099 @@
+# ============================================================================
+# BASELINE TWO-CHANNEL COSINE/SINE U-NET FOR InSAR PHASE UNWRAPPING
+# Redandancy1a.txt baseline adapted to the InSAR-DLPU MATLAB dataset.
+# Dataset and external workflow reference: RedandancyInsar3b.txt (attached master).
+# InSAR uses the master folder pairs and subset seed; the baseline training seed
+# is retained from Redandancy1a.txt. Set FIXED_SEED = 603 for a matched-seed comparison.
+# Set DATASET_ROOT or the INSAR_DLPU_ROOT environment variable.
+# Run: python InSAR_Baseline_Verified_600_DPI.txt
+# Jupyter: %run InSAR_Baseline_Verified_600_DPI.txt
+# Requires torch, numpy, scipy, scikit-image, matplotlib, pillow and ipython.
+# h5py is optional for MATLAB v7.3; Tk is optional for graphical file selection.
+# No added synthetic noise, no Fourier shift, no additional observation.
+#
+# Algorithm classification:
+#   This program implements a baseline five-level U-Net for supervised 
+#   phase unwrapping. It uses one wrapped-phase observation and predicts one
+#   continuous unwrapped-phase map.
+#
+# Input representation:
+#   The single wrapped phase map phi_w is transformed into two channels:
+#       channel 1 = cos(phi_w)
+#       channel 2 = sin(phi_w)
+#   Therefore, the network input tensor has shape [B, 2, H, W]. The two
+#   channels are complementary circular encodings of the same wrapped phase
+#   map, not two separate observations. This representation avoids the
+#   artificial discontinuity at the -pi/pi wrapping boundary.
+#
+# Network architecture:
+#   - Five-level encoder-decoder U-Net.
+#   - Two 3x3 convolutions per convolutional block.
+#   - Group normalization and ReLU activation.
+#   - 2x2 max pooling for downsampling.
+#   - Transposed convolutions for upsampling.
+#   - Standard U-Net skip connections formed by concatenating encoder and
+#     decoder feature maps at corresponding spatial levels.
+#   - One 1x1 output convolution producing a single unwrapped-phase channel
+#     with shape [B, 1, H, W].
+#
+# Training objective:
+#   total loss = MAE + 0.20 * gradient loss + 0.001 * total variation loss.
+#   A global phase offset is removed before computing reference-based losses,
+#   since phase unwrapping solutions can be equivalent up to an additive
+#   constant.
+#
+# Evaluation and outputs:
+#   The program trains and validates the baseline model, selects the best
+#   validation checkpoint, evaluates the test set, calculates phase-unwrapping
+#   metrics, saves figures and numerical outputs, and can repeatedly process
+#   external 256x256 wrapped-phase maps. External reference-based metrics are
+#   calculated only when an unwrapped ground-truth map is supplied.
+#
+# Baseline interpretation:
+#   This model should be reported as a baseline U-Net with a two-channel
+#   cosine/sine encoding of one wrapped-phase input and a one-channel
+#   unwrapped-phase output. It is a baseline U-Net implementation rather than
+#   the exact original vanilla U-Net because it uses GroupNorm and a composite
+#   phase-unwrapping loss.
+# ============================================================================
+
+import csv
+import hashlib
+import re
+from contextlib import contextmanager
+from tempfile import mkdtemp
+from uuid import uuid4
+import copy
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn as nn
+from IPython.display import display
+from PIL import Image
+from scipy.stats import ttest_rel, wilcoxon
+from scipy.io import loadmat
+from skimage.metrics import structural_similarity
+from torch.utils.data import DataLoader, Dataset
+
+try:
+    _ip = get_ipython()
+except NameError:
+    _ip = None
+if _ip is not None:
+    _ip.run_line_magic("matplotlib", "inline")
+del _ip
+
+# ============================= SETTINGS =============================
+USE_TIME_BASED_SEED = False
+FIXED_SEED = 600
+SEED = int(time.time_ns() % (2**32 - 1)) if USE_TIME_BASED_SEED else FIXED_SEED
+SEED = max(1, SEED)
+USE_CUDA = True
+H = W = 256
+EPOCHS = 100
+BATCH_SIZE = 1
+DATASET_ROOT = Path(os.environ.get("INSAR_DLPU_ROOT", str(Path.home() / "Downloads" / "InSARDLPU"))).expanduser()
+# IMAGE COUNTS: edit these three integers before running.
+TRAIN_SAMPLES = 30000   # Training pairs: 1 to 30,000.
+VAL_SAMPLES = 1000      # Validation pairs: 1 to 1,000.
+TEST_SAMPLES = 100      # Real test pairs: 1 to 100.
+DATA_SUBSET_SEED = 603
+WRAPPED_MAT_KEY = None   # Set a variable name if a MAT file contains multiple phase matrices.
+ABSOLUTE_MAT_KEY = None
+EXTERNAL_WRAPPED_MAT_KEY = None  # Auto-detect for standalone files.
+EXTERNAL_ABSOLUTE_MAT_KEY = None
+EXTERNAL_OUTPUT_ROOT = Path.home() / "InSAR_External" / "baseline"
+# Optional physical phase range mapped to the full grayscale code range (e.g. 0..255).
+# If None: keep legacy min/max decoding for wrapped PNGs; use numeric radians for truth.
+EXTERNAL_WRAPPED_GRAYSCALE_RANGE_RAD = None
+EXTERNAL_REFERENCE_GRAYSCALE_RANGE_RAD = None
+SPLIT_FOLDERS = {
+    "train": ("train_wrapped", "train_absolute"),
+    "validation": ("test_wrapped", "test_absolute"),
+    "test_real": ("test_wrapped_real", "test_absolute_real"),
+}
+BASE_FILTERS = 16
+LEARNING_RATE = 5e-5
+WEIGHT_DECAY = 1e-5
+GRADIENT_CLIP_NORM = 1.0
+USE_MIXED_PRECISION = False
+MAX_EPOCH_RETRIES = 3
+LAMBDA_GRAD = 0.20
+LAMBDA_TV = 0.001
+NUM_WORKERS = 0
+SHOW_IN_NOTEBOOK = True
+MINIMUM_IMAGE_DPI = 600
+IMAGE_DPI = 600
+SAVE_ALL_TEST_IMAGES = False  # Set False to disable bulk held-out PNG/NPY export.
+SAVE_REFERENCE_PANEL = True
+SAVE_EXTERNAL_COMBINED_FIGURE = True
+SAVE_EXTERNAL_SEPARATE_IMAGES = True
+VERIFY_EXTERNAL_FILES_ON_DISK = True
+TRAIN_EVEN_NOT_NEEDED = True
+
+# Repeated external wrapped-phase inference, matching the attached two-channel workflow.
+ASK_FOR_EXTERNAL_WRAPPED_PHASE = True
+DISPLAY_TEST_INDICES = [0, 1, 2, 3]
+BOOTSTRAP_RESAMPLES = 10_000
+BOOTSTRAP_CONFIDENCE = 0.95
+PUBLICATION_RANDOM_SEED = 20260919
+WRAP_COUNT_TOLERANCE = 0
+ONE_FRINGE_TOLERANCE_CYCLES = 1
+
+required_folders = {folder for pair in SPLIT_FOLDERS.values() for folder in pair}
+DATASET_ROOT = DATASET_ROOT.resolve()
+def has_split_folders(path):
+    return all((path / name).is_dir() for name in required_folders)
+if DATASET_ROOT.is_dir() and not has_split_folders(DATASET_ROOT):
+    parents = [child for child in DATASET_ROOT.iterdir() if child.is_dir() and has_split_folders(child)]
+    if len(parents) == 1:
+        DATASET_ROOT = parents[0]
+if not has_split_folders(DATASET_ROOT):
+    missing = sorted(name for name in required_folders if not (DATASET_ROOT / name).is_dir())
+    raise FileNotFoundError(f"Set DATASET_ROOT or INSAR_DLPU_ROOT. Missing under {DATASET_ROOT}: {missing}")
+for label, count, limit in (("training", TRAIN_SAMPLES, 30_000),
+                            ("validation", VAL_SAMPLES, 1_000),
+                            ("real test", TEST_SAMPLES, 100)):
+    if type(count) is not int or not 1 <= count <= limit:
+        raise ValueError(f"{label} count must be an integer from 1 to {limit:,}; got {count!r}.")
+print(f"Selected InSAR image pairs: {TRAIN_SAMPLES:,} training, "
+      f"{VAL_SAMPLES:,} validation, {TEST_SAMPLES:,} real testing.", flush=True)
+DATA_TAG = hashlib.sha256(repr((str(DATASET_ROOT), SPLIT_FOLDERS, DATA_SUBSET_SEED,
+                               WRAPPED_MAT_KEY, ABSOLUTE_MAT_KEY)).encode("utf-8")).hexdigest()[:10]
+RUN_LABEL = f"baseline_s{SEED}_n{TRAIN_SAMPLES}-{VAL_SAMPLES}-{TEST_SAMPLES}_{DATA_TAG}"
+RESULTS_DIR = Path.home() / "Documents" / "ChatGPT" / "InSAR_DLPU" / RUN_LABEL
+MODEL_DIR = RESULTS_DIR / "models"
+METRICS_DIR = RESULTS_DIR / "metrics"
+FIGURES_DIR = RESULTS_DIR / "figures"
+IMAGES_DIR = RESULTS_DIR / "individual_test_images"
+for folder in (RESULTS_DIR, MODEL_DIR, METRICS_DIR, FIGURES_DIR, IMAGES_DIR):
+    folder.mkdir(parents=True, exist_ok=True)
+PROGRESS_LOG_PATH = RESULTS_DIR / "live_progress.txt"
+BEST_MODEL_PATH = MODEL_DIR / "best_cos_sin_input_one_output_unet.pt"
+
+
+def report_progress(message):
+    text = str(message)
+    print(text, flush=True)
+    with open(PROGRESS_LOG_PATH, "a", encoding="utf-8", buffering=1) as file:
+        file.write(text + "\n")
+
+
+def write_verified_png(path, writer, expected_size=None):
+    """Save to disk, verify the PNG and 600 DPI, then publish the final file."""
+    path = Path(path).resolve()
+    temporary = path.with_name(f".png_{uuid4().hex}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        writer(temporary)
+        with Image.open(temporary) as image:
+            dpi = image.info.get("dpi", (0, 0))
+            width, height = image.size
+            # PNG stores integer pixels per metre; 600 DPI reads back as about 599.999.
+            if image.format != "PNG" or len(dpi) != 2 or any(abs(v - 600) > 0.05 for v in dpi):
+                raise RuntimeError(f"Expected a 600-DPI PNG, got {image.format} at {dpi} DPI.")
+            if expected_size is not None and image.size != expected_size:
+                raise RuntimeError(f"Expected {expected_size} pixels, got {image.size}.")
+            image.verify()
+        temporary.replace(path)
+        print(f"Saved and verified 600-DPI PNG ({width}x{height} px): {path}", flush=True)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError(f"Could not save 600-DPI PNG to {path}: {error}") from error
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def save_figure_600dpi(figure, path):
+    write_verified_png(path, lambda target: figure.savefig(
+        target, format="png", dpi=600, bbox_inches="tight", facecolor="white"))
+
+
+def save_raster_600dpi(pixels, path):
+    with Image.fromarray(pixels) as image:
+        write_verified_png(path, lambda target: image.save(
+            target, format="PNG", dpi=(600, 600), compress_level=6), expected_size=image.size)
+
+
+def verify_png_minimum_dpi(path, minimum_dpi=MINIMUM_IMAGE_DPI):
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError(f"PNG image was not saved correctly: {path}")
+    with Image.open(path) as image:
+        dpi = image.info.get("dpi", (0, 0))
+    if isinstance(dpi, (int, float)):
+        dpi = (float(dpi), float(dpi))
+    if len(dpi) < 2 or min(float(dpi[0]), float(dpi[1])) < minimum_dpi - 1:
+        raise RuntimeError(f"PNG DPI is below {minimum_dpi}: {path}; stored DPI={dpi}")
+    return dpi
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+device = torch.device("cuda" if USE_CUDA and torch.cuda.is_available() else "cpu")
+report_progress(f"Device: {device}; run label: {RUN_LABEL}")
+report_progress("Architecture: one wrapped observation encoded by cosine/sine channels -> one unwrapped output channel")
+
+# ========================== INSAR-DLPU DATA LOADING ==========================
+def wrap_phase(phase):
+    return np.angle(np.exp(1j * phase)).astype(np.float32)
+
+
+def encode_wrapped_phase(wrapped):
+    return np.stack((np.cos(wrapped), np.sin(wrapped))).astype(np.float32)
+
+
+def load_dlpu_matrix(path, key=None):
+    """Read an actual numerical phase map, never a color-rendered preview."""
+    def candidate(value):
+        a = np.asarray(value)
+        return a.squeeze().shape == (H, W) and a.dtype.kind in "fiu"
+
+    try:
+        arrays = loadmat(path, variable_names=[key] if key else None)
+    except (NotImplementedError, ValueError):
+        # SciPy cannot read v7.3; only use the HDF5 fallback on HDF5 inputs.
+        try:
+            import h5py
+        except ImportError as error:
+            raise RuntimeError(f"Cannot read {path} with SciPy. Install h5py for MATLAB v7.3 files.") from error
+        if not h5py.is_hdf5(path):
+            raise
+        with h5py.File(path, "r") as handle:
+            arrays = {}
+            for name in ([key] if key else list(handle)):
+                item = handle.get(name)
+                if isinstance(item, h5py.Dataset) and item.dtype.kind in "fiu" and tuple(
+                        d for d in item.shape if d != 1) == (H, W):
+                    value = item[()]
+                    arrays[name] = value.T if "MATLAB_class" in item.attrs else value
+    names = [name for name, value in arrays.items()
+             if not name.startswith("__") and candidate(value)]
+    if key is not None:
+        names = [name for name in names if name == key]
+    if len(names) != 1:
+        raise ValueError(f"{path}: expected one {H}x{W} real numeric phase matrix; "
+                         f"candidates={names}; available keys={list(arrays)}. "
+                         "Set WRAPPED_MAT_KEY or ABSOLUTE_MAT_KEY as appropriate.")
+    matrix = np.ascontiguousarray(np.asarray(arrays[names[0]]).squeeze(), dtype=np.float32)
+    if not np.isfinite(matrix).all():
+        raise ValueError(f"{path}: non-finite phase pixels. The original model does not support masks.")
+    return matrix
+
+
+def list_dlpu_pairs(split, count, salt):
+    def by_id(folder_name):
+        folder = DATASET_ROOT / folder_name
+        if not folder.is_dir():
+            raise FileNotFoundError(f"Missing {folder}. Set DATASET_ROOT to the folder containing the six official MAT folders.")
+        paths = {}
+        for path in folder.iterdir():
+            if path.is_file() and path.suffix.lower() == ".mat":
+                if path.stem in paths:
+                    raise ValueError(f"Duplicate ID {path.stem!r} in {folder}.")
+                paths[path.stem] = path
+        return paths
+
+    wrapped, reference = (by_id(folder) for folder in SPLIT_FOLDERS[split])
+    if wrapped.keys() != reference.keys():
+        raise ValueError(f"{split}: unmatched MAT IDs. Missing references: "
+                         f"{sorted(wrapped.keys() - reference.keys())[:5]}; missing wrapped "
+                         f"files: {sorted(reference.keys() - wrapped.keys())[:5]}.")
+    ids = sorted(wrapped)
+    if len(ids) < count:
+        raise ValueError(f"{split}: requested {count} pairs, but only {len(ids)} matched pairs are available.")
+    if count < len(ids):
+        # One reproducible permutation; smaller subsets are nested in larger subsets.
+        rng = np.random.default_rng(np.random.SeedSequence([DATA_SUBSET_SEED, salt]))
+        ids = sorted(ids[i] for i in rng.permutation(len(ids))[:count])
+    return [(i, wrapped[i], reference[i]) for i in ids]
+
+
+class PhaseDataset(Dataset):
+    def __init__(self, split, count, salt):
+        self.split = split
+        self.records = list_dlpu_pairs(split, count, salt)
+
+    def set_epoch(self, epoch):
+        # Fixed file-backed samples; the training loader shuffles each epoch.
+        pass
+
+    def __len__(self):
+        return len(self.records)
+
+    def sample(self, index):
+        _, wrapped_path, reference_path = self.records[index]
+        wrapped = load_dlpu_matrix(wrapped_path, WRAPPED_MAT_KEY)
+        if wrapped.min() < -np.pi - 1e-4 or wrapped.max() > 2 * np.pi + 1e-4:
+            raise ValueError(f"{wrapped_path}: expected a wrapped phase matrix in radians.")
+        wrapped = wrap_phase(wrapped)
+        target = load_dlpu_matrix(reference_path, ABSOLUTE_MAT_KEY)
+        return encode_wrapped_phase(wrapped), target[None], wrapped
+
+    def __getitem__(self, index):
+        inputs, targets, _ = self.sample(index)
+        return torch.from_numpy(inputs), torch.from_numpy(targets)
+
+
+train_dataset = PhaseDataset("train", TRAIN_SAMPLES, 11)
+val_dataset = PhaseDataset("validation", VAL_SAMPLES, 22)
+test_dataset = PhaseDataset("test_real", TEST_SAMPLES, 33)
+for dataset in (train_dataset, val_dataset):
+    dataset.sample(0)
+with (RESULTS_DIR / "selected_dlpu_pairs.csv").open("w", newline="", encoding="utf-8") as file:
+    writer = csv.writer(file)
+    writer.writerow(["split", "sample_id", "wrapped_path", "absolute_reference_path"])
+    for dataset in (train_dataset, val_dataset, test_dataset):
+        writer.writerows((dataset.split, *record) for record in dataset.records)
+report_progress(f"InSAR-DLPU: {TRAIN_SAMPLES} train / {VAL_SAMPLES} validation / {TEST_SAMPLES} real test. No added noise.")
+loader_args = dict(batch_size=BATCH_SIZE, num_workers=NUM_WORKERS, pin_memory=(device.type == "cuda"))
+train_generator = torch.Generator().manual_seed(SEED)
+train_loader = DataLoader(train_dataset, shuffle=True, generator=train_generator, **loader_args)
+val_loader = DataLoader(val_dataset, shuffle=False, **loader_args)
+test_loader = DataLoader(test_dataset, shuffle=False, **loader_args)
+
+# ================================ U-NET ================================
+def suitable_group_count(channels, maximum_groups=8):
+    for groups in range(min(maximum_groups, channels), 0, -1):
+        if channels % groups == 0:
+            return groups
+    return 1
+
+
+class ConvBlock(nn.Module):
+    def __init__(self, input_channels, output_channels):
+        super().__init__()
+        groups = suitable_group_count(output_channels)
+        self.block = nn.Sequential(
+            nn.Conv2d(input_channels, output_channels, 3, padding=1, bias=False),
+            nn.GroupNorm(groups, output_channels), nn.ReLU(inplace=True),
+            nn.Conv2d(output_channels, output_channels, 3, padding=1, bias=False),
+            nn.GroupNorm(groups, output_channels), nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class CosSinInputOneOutputUNet256FiveLevel(nn.Module):
+    def __init__(self, base_filters=16):
+        super().__init__()
+        b = base_filters
+        self.pool = nn.MaxPool2d(2)
+        self.e1 = ConvBlock(2, b)
+        self.e2 = ConvBlock(b, 2*b)
+        self.e3 = ConvBlock(2*b, 4*b)
+        self.e4 = ConvBlock(4*b, 8*b)
+        self.e5 = ConvBlock(8*b, 16*b)
+        self.mid = ConvBlock(16*b, 32*b)
+        self.u5 = nn.ConvTranspose2d(32*b, 16*b, 2, stride=2); self.d5 = ConvBlock(32*b, 16*b)
+        self.u4 = nn.ConvTranspose2d(16*b, 8*b, 2, stride=2); self.d4 = ConvBlock(16*b, 8*b)
+        self.u3 = nn.ConvTranspose2d(8*b, 4*b, 2, stride=2); self.d3 = ConvBlock(8*b, 4*b)
+        self.u2 = nn.ConvTranspose2d(4*b, 2*b, 2, stride=2); self.d2 = ConvBlock(4*b, 2*b)
+        self.u1 = nn.ConvTranspose2d(2*b, b, 2, stride=2); self.d1 = ConvBlock(2*b, b)
+        self.output = nn.Conv2d(b, 1, 1)
+
+    def forward(self, x):
+        e1 = self.e1(x); e2 = self.e2(self.pool(e1)); e3 = self.e3(self.pool(e2))
+        e4 = self.e4(self.pool(e3)); e5 = self.e5(self.pool(e4)); mid = self.mid(self.pool(e5))
+        d5 = self.d5(torch.cat((self.u5(mid), e5), 1)); d4 = self.d4(torch.cat((self.u4(d5), e4), 1))
+        d3 = self.d3(torch.cat((self.u3(d4), e3), 1)); d2 = self.d2(torch.cat((self.u2(d3), e2), 1))
+        d1 = self.d1(torch.cat((self.u1(d2), e1), 1))
+        return self.output(d1)
+
+
+model = CosSinInputOneOutputUNet256FiveLevel(BASE_FILTERS).to(device)
+report_progress(f"Trainable parameters: {sum(p.numel() for p in model.parameters()):,}")
+
+# ========================== LOSSES AND METRICS =========================
+def remove_global_offset(prediction, target):
+    offset = (prediction-target).mean(dim=(2,3), keepdim=True)
+    return prediction-offset, offset
+
+
+def gradient_loss(prediction, target):
+    ex = (prediction[:,:,:,1:]-prediction[:,:,:,:-1])-(target[:,:,:,1:]-target[:,:,:,:-1])
+    ey = (prediction[:,:,1:,:]-prediction[:,:,:-1,:])-(target[:,:,1:,:]-target[:,:,:-1,:])
+    return ex.abs().mean() + ey.abs().mean()
+
+
+def total_variation_loss(prediction):
+    return (prediction[:,:,:,1:]-prediction[:,:,:,:-1]).abs().mean() + (prediction[:,:,1:,:]-prediction[:,:,:-1,:]).abs().mean()
+
+
+def fitted_error_plane_residual_metric(prediction, target):
+    error = (prediction-target)[:,0]
+    batch,height,width = error.shape
+    yy,xx = torch.meshgrid(torch.linspace(-1,1,height,device=error.device),torch.linspace(-1,1,width,device=error.device),indexing="ij")
+    design = torch.stack((xx.flatten(),yy.flatten(),torch.ones(height*width,device=error.device)),1)
+    fitted = (error.reshape(batch,-1) @ torch.linalg.pinv(design).T) @ design.T
+    return (error.reshape(batch,-1)-fitted).abs().mean()
+
+
+def compute_losses(raw_prediction, target):
+    prediction,_ = remove_global_offset(raw_prediction,target)
+    mae = (prediction-target).abs().mean()
+    grad = gradient_loss(prediction,target)
+    tv = total_variation_loss(prediction)
+    rmse = torch.sqrt(((prediction-target)**2).mean())
+    pr = fitted_error_plane_residual_metric(prediction,target)
+    total = mae + LAMBDA_GRAD*grad + LAMBDA_TV*tv
+    return total,mae,grad,tv,rmse,pr,prediction
+
+
+optimizer = torch.optim.AdamW(model.parameters(),lr=LEARNING_RATE,weight_decay=WEIGHT_DECAY)
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer,mode="min",factor=0.5,patience=5)
+scaler = torch.amp.GradScaler("cuda",enabled=(USE_MIXED_PRECISION and device.type=="cuda"))
+metric_names = ("total","mae","gradient","tv","rmse","pr")
+history = {f"{split}_{name}":[] for split in ("train","val") for name in metric_names}
+
+
+def run_epoch(loader,training,epoch_number=None):
+    model.train(training); sums=np.zeros(len(metric_names)); count=0
+    context = torch.enable_grad() if training else torch.no_grad()
+    with context:
+        for batch_index,(inputs,targets) in enumerate(loader):
+            inputs=inputs.to(device).float(); targets=targets.to(device).float()
+            if not torch.isfinite(inputs).all() or not torch.isfinite(targets).all():
+                raise FloatingPointError(f"Non-finite data at epoch={epoch_number}, batch={batch_index}")
+            if training: optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda",enabled=(training and USE_MIXED_PRECISION and device.type=="cuda")):
+                raw=model(inputs)
+            values=compute_losses(raw.float(),targets)
+            if not all(torch.isfinite(v) for v in values[:6]):
+                raise FloatingPointError(f"Non-finite loss at epoch={epoch_number}, batch={batch_index}")
+            if training:
+                scaler.scale(values[0]).backward(); scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(),GRADIENT_CLIP_NORM,error_if_nonfinite=True)
+                scaler.step(optimizer); scaler.update()
+            batch_size=inputs.size(0); sums += batch_size*np.asarray([v.detach().item() for v in values[:6]]); count += batch_size
+    if count==0: raise RuntimeError("Data loader returned no samples")
+    return sums/count
+
+
+def checkpoint_config():
+    return {"height":H,"width":W,"input_channels":2,"output_channels":1,"run_seed":SEED,"unet_encoder_levels":5,"dataset":"InSAR-DLPU","data_tag":DATA_TAG,
+            "base_filters":BASE_FILTERS,"split_counts":[TRAIN_SAMPLES,VAL_SAMPLES,TEST_SAMPLES],
+            "lambda_gradient":LAMBDA_GRAD,"lambda_tv":LAMBDA_TV}
+
+
+def save_checkpoint(epoch,validation_loss,note):
+    partial = BEST_MODEL_PATH.with_suffix(".tmp")
+    torch.save({"epoch":int(epoch),"model_state_dict":model.state_dict(),"optimizer_state_dict":optimizer.state_dict(),
+                "scheduler_state_dict":scheduler.state_dict(),"scaler_state_dict":scaler.state_dict(),
+                "best_validation_loss":float(validation_loss),"history":history,"checkpoint_note":note,
+                "config":checkpoint_config()},partial)
+    partial.replace(BEST_MODEL_PATH)
+
+RUN_TRAINING = TRAIN_EVEN_NOT_NEEDED or not BEST_MODEL_PATH.is_file()
+if RUN_TRAINING:
+    run_epoch(val_loader,False,"initial")  # Preflight only; never publish an untrained model.
+    best_validation = float("inf")
+    for epoch in range(1,EPOCHS+1):
+        train_dataset.set_epoch(epoch)
+        states=(copy.deepcopy(model.state_dict()),copy.deepcopy(optimizer.state_dict()),copy.deepcopy(scheduler.state_dict()),copy.deepcopy(scaler.state_dict()))
+        succeeded=False
+        for retry in range(MAX_EPOCH_RETRIES+1):
+            try:
+                if retry:
+                    model.load_state_dict(states[0]); optimizer.load_state_dict(states[1]); scheduler.load_state_dict(states[2]); scaler.load_state_dict(states[3])
+                    for group in optimizer.param_groups: group["lr"]=LEARNING_RATE*(0.5**retry)
+                train_values=run_epoch(train_loader,True,f"{epoch}-{retry}"); val_values=run_epoch(val_loader,False,f"{epoch}-val")
+                succeeded=True; break
+            except (FloatingPointError,RuntimeError) as error:
+                report_progress(f"Epoch {epoch} retry {retry} rejected: {error}")
+        if not succeeded: break
+        scheduler.step(float(val_values[0]))
+        for split,values in (("train",train_values),("val",val_values)):
+            for name,value in zip(metric_names,values): history[f"{split}_{name}"].append(float(value))
+        if float(val_values[0]) < best_validation:
+            best_validation=float(val_values[0]); save_checkpoint(epoch,best_validation,"best validation checkpoint")
+        report_progress(f"Epoch {epoch:03d}/{EPOCHS} | train MAE={train_values[1]:.6f}, grad={train_values[2]:.6f}, TV={train_values[3]:.6f} | val MAE={val_values[1]:.6f}")
+
+    if not history["train_mae"]:
+        raise RuntimeError("No InSAR training epoch completed; no new model was published.")
+    best_saved = torch.load(BEST_MODEL_PATH, map_location="cpu", weights_only=True)
+    best_saved["history"] = history
+    partial = BEST_MODEL_PATH.with_suffix(".tmp")
+    torch.save(best_saved, partial)
+    partial.replace(BEST_MODEL_PATH)
+    del best_saved
+
+checkpoint=torch.load(BEST_MODEL_PATH,map_location=device,weights_only=True)
+if checkpoint.get("config") != checkpoint_config():
+    raise RuntimeError("Checkpoint is incompatible with this InSAR baseline configuration. Set TRAIN_EVEN_NOT_NEEDED=True.")
+model.load_state_dict(checkpoint["model_state_dict"]); history=checkpoint.get("history",history); model.eval()
+validation_metrics=run_epoch(val_loader,False,"best-validation"); test_metrics=run_epoch(test_loader,False,"best-test")
+
+# =========================== LOSS FIGURE ===========================
+epoch_axis=np.arange(1,len(history["train_mae"])+1)
+loss_figure,axes=plt.subplots(1,3,figsize=(18,5.5))
+for axis,(key,title,ylabel) in zip(axes,(("mae","MAE loss","MAE (rad)"),("gradient","Gradient loss","Gradient loss"),("tv","Total variation loss","TV loss"))):
+    axis.plot(epoch_axis,history[f"train_{key}"],label="Training",linewidth=2)
+    axis.plot(epoch_axis,history[f"val_{key}"],label="Validation",linewidth=2)
+    axis.set_title(title); axis.set_xlabel("Epoch"); axis.set_ylabel(ylabel); axis.grid(True,alpha=.35); axis.legend()
+loss_figure.tight_layout(); curve_path=FIGURES_DIR/"learning_curves_mae_gradient_tv.png"
+save_figure_600dpi(loss_figure, curve_path)
+if SHOW_IN_NOTEBOOK: display(loss_figure)
+plt.close(loss_figure)
+
+# ========================== TEST EVALUATION ==========================
+def local_ssim(reference,estimate):
+    data_range=float(max(reference.max(),estimate.max())-min(reference.min(),estimate.min()))
+    return 1.0 if data_range<=np.finfo(float).eps and np.allclose(reference,estimate) else float(structural_similarity(reference,estimate,data_range=data_range,win_size=7,gaussian_weights=True,sigma=1.5,use_sample_covariance=False))
+
+
+def plane_residual_numpy(error):
+    h,w=error.shape; yy,xx=np.mgrid[-1:1:complex(h),-1:1:complex(w)]; design=np.column_stack((xx.ravel(),yy.ravel(),np.ones(h*w)))
+    coefficients=np.linalg.lstsq(design,error.ravel(),rcond=None)[0]; return float(np.mean(np.abs(error-(design@coefficients).reshape(h,w))))
+
+
+def wrap_count_map(unwrapped,wrapped):
+    return np.rint((unwrapped-wrapped)/(2*np.pi)).astype(np.int64)
+
+
+def bootstrap_mean_ci(values,confidence=BOOTSTRAP_CONFIDENCE,resamples=BOOTSTRAP_RESAMPLES,seed=PUBLICATION_RANDOM_SEED):
+    values=np.asarray(values,float)
+    if values.size==1: return float(values[0]),float(values[0])
+    rng=np.random.default_rng(seed); means=np.empty(resamples)
+    for start in range(0,resamples,1000):
+        n=min(1000,resamples-start); means[start:start+n]=values[rng.integers(0,values.size,(n,values.size))].mean(1)
+    alpha=1-confidence; return float(np.quantile(means,alpha/2)),float(np.quantile(means,1-alpha/2))
+
+
+def predict_test_sample(index):
+    inputs,targets,wrapped=test_dataset.sample(index)
+    sample_id, wrapped_path, reference_path = test_dataset.records[index]
+    target_tensor=torch.from_numpy(targets[None]).to(device)
+    with torch.inference_mode(): raw=model(torch.from_numpy(inputs[None]).to(device)); prediction,_=remove_global_offset(raw,target_tensor)
+    predicted=prediction[0,0].cpu().numpy()
+    return {"wrapped_phase":wrapped,"target_unwrapped":targets[0],"predicted_unwrapped":predicted,"prediction_error":predicted-targets[0]}, (sample_id, str(wrapped_path), str(reference_path))
+
+
+def evaluate_test_set():
+    rows=[]; pooled=[]
+    for index in range(TEST_SAMPLES):
+        maps,(sample_id,wrapped_path,reference_path)=predict_test_sample(index); target=maps["target_unwrapped"].astype(float); prediction=maps["predicted_unwrapped"].astype(float); wrapped=maps["wrapped_phase"].astype(float); error=prediction-target; pooled.append(error.ravel())
+        true_wrap=wrap_count_map(target,wrapped); pred_wrap=wrap_count_map(prediction,wrapped); wrap_error=pred_wrap-true_wrap
+        rows.append({"sample_index":index+1,"sample_id":sample_id,"wrapped_path":wrapped_path,"reference_path":reference_path,"mae_rad":float(np.mean(np.abs(error))),"mse_rad2":float(np.mean(error**2)),"rmse_rad":float(np.sqrt(np.mean(error**2))),"ssim":local_ssim(target,prediction),"pr_rad":plane_residual_numpy(error),"wca":float(np.mean(wrap_error==WRAP_COUNT_TOLERANCE)),"ofa":float(np.mean(np.abs(wrap_error)<=ONE_FRINGE_TOLERANCE_CYCLES)),"max_phase_error_rad":float(np.max(error)),"min_phase_error_rad":float(np.min(error)),"p95_abs_error_rad":float(np.percentile(np.abs(error),95))})
+    pooled=np.concatenate(pooled); metrics=[k for k in rows[0] if k not in ("sample_index","sample_id","wrapped_path","reference_path")]; aggregates=[]
+    for i,key in enumerate(metrics):
+        values=np.asarray([row[key] for row in rows]); low,high=bootstrap_mean_ci(values,seed=PUBLICATION_RANDOM_SEED+i)
+        aggregates.append({"metric":key,"mean":float(values.mean()),"std":float(values.std(ddof=1)) if len(values)>1 else 0.0,"median":float(np.median(values)),"minimum":float(values.min()),"maximum":float(values.max()),"p95":float(np.percentile(values,95)),"ci_low":low,"ci_high":high})
+    lookup={row["metric"]:row for row in aggregates}
+    print("\n"+"="*84); print(f"AGGREGATED PHASE METRICS OVER ALL {TEST_SAMPLES} REAL TEST IMAGES"); print("="*84)
+    print(f"Number of test images: {TEST_SAMPLES}"); print(f"Number of pooled pixels: {pooled.size}")
+    print(f"MAE : {np.mean(np.abs(pooled)):.8f} rad"); print(f"RMSE: {np.sqrt(np.mean(pooled**2)):.8f} rad")
+    print(f"SSIM (7x7 Gaussian window): {lookup['ssim']['mean']:.8f}"); print(f"PR : {lookup['pr_rad']['mean']:.8f} rad")
+    print(f"WCA : {lookup['wca']['mean']:.8f} ({100*lookup['wca']['mean']:.4f}%)"); print(f"OFA : {lookup['ofa']['mean']:.8f} ({100*lookup['ofa']['mean']:.4f}%)")
+    print(f"Maximum phase error: {np.max(pooled):.8f} rad"); print(f"Minimum phase error: {np.min(pooled):.8f} rad"); print(f"P95 absolute phase error: {np.percentile(np.abs(pooled),95):.8f} rad"); print("="*84)
+    per_image_path=METRICS_DIR/"test_per_image_metrics.csv"; aggregate_path=METRICS_DIR/"test_aggregate_metrics.csv"
+    with open(per_image_path,"w",newline="",encoding="utf-8") as file: writer=csv.DictWriter(file,fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
+    with open(aggregate_path,"w",newline="",encoding="utf-8") as file: writer=csv.DictWriter(file,fieldnames=list(aggregates[0])); writer.writeheader(); writer.writerows(aggregates)
+    np.savez(METRICS_DIR/"test_metrics.npz",pooled_error=pooled,**{key:np.asarray([row[key] for row in rows]) for key in metrics})
+    headline = {"mae_rad": float(np.mean(np.abs(pooled))), "rmse_rad": float(np.sqrt(np.mean(pooled**2))),
+                **{name: lookup[name]["mean"] for name in ("ssim","pr_rad","wca","ofa")},
+                "max_phase_error_rad": float(np.max(pooled)), "min_phase_error_rad": float(np.min(pooled)),
+                "p95_abs_error_rad": float(np.percentile(np.abs(pooled),95))}
+    with (METRICS_DIR / "real_test_nine_metrics.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["metric", "value"])
+        writer.writerows(headline.items())
+    # Match the master publication table: average each per-image metric.
+    # The original headline report above remains available (includes pooled errors).
+    with (METRICS_DIR / "master_style_nine_metrics_per_image_means.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=list(aggregates[0]))
+        writer.writeheader()
+        writer.writerows(lookup[key] for key in headline)
+    return rows,aggregates
+
+
+test_rows,test_aggregates=evaluate_test_set()
+
+# Paired statistical baseline retained for the single output.
+model_mae=np.asarray([r["mae_rad"] for r in test_rows]); baseline_mae=[]
+for index in range(TEST_SAMPLES):
+    maps,_=predict_test_sample(index); wrapped=maps["wrapped_phase"].astype(float); target=maps["target_unwrapped"].astype(float); aligned=wrapped-float(np.mean(wrapped-target)); baseline_mae.append(np.mean(np.abs(aligned-target)))
+baseline_mae = np.asarray(baseline_mae)
+paired_delta = model_mae - baseline_mae
+paired_t_p = float(ttest_rel(model_mae,baseline_mae).pvalue) if paired_delta.size > 1 and np.any(paired_delta) else "NA"
+wilcoxon_p = float(wilcoxon(model_mae,baseline_mae,zero_method="pratt").pvalue) if paired_delta.size > 1 and np.any(paired_delta) else "NA"
+with open(METRICS_DIR/"paired_baseline_statistics.csv","w",newline="",encoding="utf-8") as file:
+    writer=csv.writer(file); writer.writerow(["comparison","model_mean","baseline_mean","paired_t_p","wilcoxon_p"]); writer.writerow(["MAE model vs aligned wrapped baseline",model_mae.mean(),baseline_mae.mean(),paired_t_p,wilcoxon_p])
+
+# ========================== FIGURES AND MAP SAVING ==========================
+def save_maps(index,maps):
+    folder=IMAGES_DIR/f"sample_{index+1:04d}"; folder.mkdir(parents=True,exist_ok=True)
+    for name,array in maps.items():
+        array=np.asarray(array,np.float32); np.save(folder/f"{name}.npy",array)
+        minimum,maximum=float(array.min()),float(array.max()); scaled=np.zeros_like(array) if maximum<=minimum else (array-minimum)/(maximum-minimum)
+        save_raster_600dpi(np.round(255*scaled).astype(np.uint8), folder/f"{name}_{IMAGE_DPI}dpi.png")
+
+if SAVE_ALL_TEST_IMAGES:
+    for index in range(TEST_SAMPLES): save_maps(index,predict_test_sample(index)[0])
+
+reference_panel_path=FIGURES_DIR/f"one_input_one_output_examples_{IMAGE_DPI}dpi.png"
+if SAVE_REFERENCE_PANEL:
+    indices=([i for i in DISPLAY_TEST_INDICES if 0 <= i < TEST_SAMPLES] or [0])[:4]; figure,axes=plt.subplots(len(indices),4,figsize=(13,3.3*len(indices)),squeeze=False)
+    keys=("wrapped_phase","target_unwrapped","predicted_unwrapped","prediction_error"); titles=("Wrapped input","Reference phase","Predicted unwrapped phase","Prediction error")
+    for row,index in enumerate(indices):
+        maps,_=predict_test_sample(index)
+        for column,(key,title) in enumerate(zip(keys,titles)):
+            handle=axes[row,column].imshow(maps[key],cmap="gray",origin="upper"); axes[row,column].set_xticks([]); axes[row,column].set_yticks([])
+            if row==0: axes[row,column].set_title(title)
+            figure.colorbar(handle,ax=axes[row,column],fraction=.046,pad=.04).set_label("Phase (rad)")
+        axes[row,0].set_ylabel(f"Test {index+1}")
+    figure.tight_layout(); save_figure_600dpi(figure, reference_panel_path)
+    if SHOW_IN_NOTEBOOK: display(figure)
+    plt.close(figure)
+
+# ========================== EXTERNAL UNWRAPPING ==========================
+def choose_phase_file(title):
+    """Open a visible Windows navigation dialog, with typed-path fallback."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        root.update()
+        selected = filedialog.askopenfilename(
+            parent=root,
+            title=title,
+            initialdir=str(Path.home()),
+            filetypes=[
+                ("Supported phase maps", "*.npy *.csv *.txt *.dat *.bin *.raw *.mat *.png *.tif *.tiff"),
+                ("NumPy arrays", "*.npy"),
+                ("MATLAB files", "*.mat"),
+                ("Text and CSV", "*.txt *.csv"),
+                ("Binary phase maps", "*.dat *.bin *.raw"),
+                ("Phase images", "*.png *.tif *.tiff"),
+                ("All files", "*.*"),
+            ],
+        )
+        root.destroy()
+        if selected:
+            return Path(selected).expanduser().resolve()
+        return None
+    except Exception as error:
+        print(f"The navigation window could not be opened: {error}")
+        print("Fallback: paste the complete file path below.")
+        selected = input(
+            "Paste the complete file path, or press Enter to cancel: "
+        ).strip().strip('"').strip("'")
+        if not selected:
+            return None
+        path = Path(selected).expanduser()
+        if not path.is_file():
+            print(f"File not found: {path}")
+            return None
+        return path.resolve()
+
+
+def load_phase_file(path, wrap_input=False):
+    """Load one 256x256 wrapped phase map from numeric, MAT, or grayscale image files."""
+    path = Path(path)
+    required = H * W
+    suffix = path.suffix.lower()
+    if suffix == ".npy":
+        phase = np.load(path, allow_pickle=False)
+    elif suffix == ".csv":
+        phase = np.loadtxt(path, delimiter=",")
+    elif suffix == ".txt":
+        try:
+            phase = np.loadtxt(path)
+        except ValueError:
+            phase = np.loadtxt(path, delimiter=",")
+    elif suffix == ".mat":
+        known_folders = {pair[0 if wrap_input else 1].lower() for pair in SPLIT_FOLDERS.values()}
+        key = EXTERNAL_WRAPPED_MAT_KEY if wrap_input else EXTERNAL_ABSOLUTE_MAT_KEY
+        if path.parent.name.lower() in known_folders and key is None:
+            key = WRAPPED_MAT_KEY if wrap_input else ABSOLUTE_MAT_KEY
+        phase = load_dlpu_matrix(path, key)
+    elif suffix in (".png", ".tif", ".tiff"):
+        with Image.open(path) as image:
+            if image.mode in ("P", "RGB", "RGBA"):
+                raise ValueError("Select a single-band phase raster, not a colored preview.")
+            float_raster = image.mode == "F"
+            grayscale_mode = image.mode
+            phase = np.asarray(image.convert("F"), dtype=np.float32)
+        if phase.shape != (H, W):
+            raise ValueError(f"Image must be exactly {H}x{W}; received {phase.shape}: {path}")
+        if not float_raster:
+            calibration = EXTERNAL_WRAPPED_GRAYSCALE_RANGE_RAD if wrap_input else EXTERNAL_REFERENCE_GRAYSCALE_RANGE_RAD
+            if calibration is not None:
+                low, high = map(float, calibration)
+                code_max = 255.0 if grayscale_mode == "L" else 65535.0 if grayscale_mode.startswith("I;16") else None
+                if code_max is None or not np.isfinite([low, high]).all() or high <= low:
+                    raise ValueError("Grayscale calibration requires 8/16-bit pixels and an increasing phase range.")
+                phase = low + (high - low) * phase / code_max
+            elif not wrap_input:
+                raise ValueError("For ground truth, use numerical radians, float TIFF, or set EXTERNAL_REFERENCE_GRAYSCALE_RANGE_RAD.")
+            else:
+                minimum, maximum = float(phase.min()), float(phase.max())
+                if maximum <= minimum:
+                    raise ValueError(f"External image has no intensity variation: {path}")
+                print("Assuming grayscale minimum/maximum correspond to -pi/+pi. Prefer numerical radians for evaluation.")
+                phase = -np.pi + 2.0 * np.pi * (phase - minimum) / (maximum - minimum)
+    elif suffix in {".dat", ".bin", ".raw", ""}:
+        size = path.stat().st_size
+        if size == required * 4:
+            phase = np.fromfile(path, np.float32)
+        elif size == required * 8:
+            phase = np.fromfile(path, np.float64)
+        else:
+            raise ValueError(
+                f"Binary input must contain exactly {required} float32 or float64 values: {path}"
+            )
+    else:
+        raise ValueError(f"Unsupported phase data format: {suffix}")
+    if np.iscomplexobj(phase):
+        if not wrap_input:
+            raise ValueError("Unwrapped reference phase must be real-valued.")
+        phase = np.angle(phase)
+    phase = np.asarray(phase, np.float32).squeeze()
+    if phase.size != required:
+        raise ValueError(f"External map must contain {required} values; received {phase.size}: {path}")
+    if phase.shape != (H, W) and phase.ndim != 1:
+        raise ValueError(f"Expected a {H}x{W} matrix or a flat row-major map: {path}")
+    phase = phase.reshape(H, W)
+    if not np.isfinite(phase).all():
+        raise ValueError(f"External map contains NaN or infinity: {path}")
+    if wrap_input and (phase.min() < -np.pi - 1e-4 or phase.max() > 2 * np.pi + 1e-4):
+        raise ValueError("External wrapped phase must be in radians in [-pi, pi] or [0, 2*pi].")
+    return wrap_phase(phase) if wrap_input else phase
+
+
+def phase_to_uint8(phase):
+    """Convert a phase map to an 8-bit display image without changing dimensions."""
+    phase = np.asarray(phase, dtype=np.float32)
+    minimum = float(phase.min())
+    maximum = float(phase.max())
+    if maximum > minimum:
+        scaled = (phase - minimum) / (maximum - minimum)
+    else:
+        scaled = np.zeros_like(phase, dtype=np.float32)
+    return np.round(255.0 * scaled).astype(np.uint8), minimum, maximum
+
+def save_exact_resolution_image(phase, path, dpi=IMAGE_DPI):
+    """Save a clean phase-map PNG with no title, metrics, axes, ticks, or numbers."""
+    dpi = max(600, int(dpi))
+    pixels, minimum, maximum = phase_to_uint8(phase)
+    height, width = pixels.shape
+    save_raster_600dpi(pixels, path)
+    np.save(path.with_suffix(".npy"), np.asarray(phase, dtype=np.float32))
+    with open(
+        path.with_name(path.stem + "_metadata.txt"), "w", encoding="utf-8"
+    ) as file:
+        file.write(f"width_pixels={width}\n")
+        file.write(f"height_pixels={height}\n")
+        file.write(f"dpi={dpi}\n")
+        file.write("annotations=False\n")
+        file.write("titles=False\n")
+        file.write("axes=False\n")
+        file.write("colourbar=False\n")
+        file.write(f"display_minimum={minimum:.10g}\n")
+        file.write(f"display_maximum={maximum:.10g}\n")
+
+@contextmanager
+def external_optional_save(label):
+    """An optional export must not prevent use of the already-saved core results."""
+    previous_figures = set(plt.get_fignums())
+    try:
+        yield
+    except (OSError, RuntimeError, ValueError) as error:
+        for number in set(plt.get_fignums()) - previous_figures:
+            plt.close(number)
+        print(f"Warning: {label} could not be saved: {error}", flush=True)
+
+
+def save_external_phase_png(array, title, path):
+    figure, axis = plt.subplots(figsize=(5.2, 4.6))
+    try:
+        image = axis.imshow(array, cmap="gray", origin="upper")
+        axis.set(title=title, xlabel="Pixel column", ylabel="Pixel row")
+        figure.colorbar(image, ax=axis, fraction=.046, pad=.04).set_label("Phase (rad)")
+        figure.tight_layout()
+        save_figure_600dpi(figure, path)
+    finally:
+        plt.close(figure)
+
+
+def unwrap_selected_external_phase(wrapped, source_path, ground_truth=None, ground_truth_path=None):
+    """Unwrap one external map, display the result, and print nine metrics when ground truth exists."""
+    network_input = encode_wrapped_phase(wrapped)[None]
+    with torch.inference_mode():
+        raw = model(torch.from_numpy(network_input).to(device))
+    if tuple(raw.shape) != (1, 1, H, W):
+        raise RuntimeError(f"Expected a single {H}x{W} output, got {tuple(raw.shape)}")
+    prediction = raw[0, 0].cpu().numpy()
+    if not np.isfinite(prediction).all():
+        raise FloatingPointError("The U-Net produced non-finite external predictions.")
+    prediction = (
+        prediction - prediction.mean()
+        if ground_truth is None
+        else prediction - float(np.mean(prediction - ground_truth))
+    )
+
+    output_root = EXTERNAL_OUTPUT_ROOT.expanduser().resolve()
+    if os.name == "nt" and len(str(output_root)) > 120:
+        raise ValueError("Set EXTERNAL_OUTPUT_ROOT to a shorter Windows path.")
+    output_root.mkdir(parents=True, exist_ok=True)
+    source_path = Path(source_path)
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_", source_path.stem)[:24] or "phase"
+    output_dir = Path(mkdtemp(prefix=f"{stem}_", dir=output_root))
+    print("External outputs will be saved to:", output_dir)
+    primary_png = output_dir / f"{stem}_unwrapped_{H}x{W}_{IMAGE_DPI}dpi.png"
+    save_exact_resolution_image(prediction, primary_png, dpi=IMAGE_DPI)
+    np.save(output_dir / f"{stem}_wrapped.npy", wrapped)
+    prediction.astype(np.float32).tofile(output_dir / f"{stem}_unwrapped_float32.dat")
+    np.save(output_dir / f"{stem}_unwrapped.npy", prediction.astype(np.float32))
+    np.savetxt(output_dir / f"{stem}_unwrapped.csv", prediction, delimiter=",")
+    if VERIFY_EXTERNAL_FILES_ON_DISK:
+        if (output_dir / f"{stem}_unwrapped_float32.dat").stat().st_size != prediction.size * 4:
+            raise OSError("Saved DAT has the wrong byte count.")
+        if (output_dir / f"{stem}_unwrapped.csv").stat().st_size == 0:
+            raise OSError("Saved CSV is empty.")
+        if not np.array_equal(np.load(output_dir / f"{stem}_unwrapped.npy", allow_pickle=False), prediction):
+            raise OSError("Saved NPY does not match the prediction.")
+
+    metrics = None
+    items = [(wrapped, "Wrapped input"), (prediction, "Predicted unwrapped phase")]
+    if ground_truth is not None:
+        error = prediction.astype(np.float64) - np.asarray(ground_truth, dtype=np.float64)
+        np.save(output_dir / f"{stem}_reference.npy", np.asarray(ground_truth, dtype=np.float32))
+        np.save(output_dir / f"{stem}_error.npy", error.astype(np.float32))
+        error.astype(np.float32).tofile(output_dir / f"{stem}_error_float32.dat")
+        np.savetxt(output_dir / f"{stem}_error.csv", error, delimiter=",")
+        items += [(ground_truth, "Ground truth"), (error, "Prediction error")]
+        true_wrap = wrap_count_map(ground_truth, wrapped)
+        predicted_wrap = wrap_count_map(prediction, wrapped)
+        wrap_error = predicted_wrap - true_wrap
+        metrics = {
+            "MAE_rad": float(np.mean(np.abs(error))),
+            "RMSE_rad": float(np.sqrt(np.mean(error ** 2))),
+            "SSIM_7x7_Gaussian": float(local_ssim(ground_truth, prediction)),
+            "PR_rad": float(plane_residual_numpy(error)),
+            "WCA": float(np.mean(wrap_error == 0)),
+            "OFA": float(np.mean(np.abs(wrap_error) <= 1)),
+            "Maximum_phase_error_rad": float(np.max(error)),
+            "Minimum_phase_error_rad": float(np.min(error)),
+            "P95_absolute_phase_error_rad": float(np.percentile(np.abs(error), 95)),
+        }
+
+    if SAVE_EXTERNAL_SEPARATE_IMAGES:
+        for (array, title), label in zip(items, ("wrapped", "unwrapped", "reference", "error")):
+            if label != "unwrapped":
+                save_exact_resolution_image(array, output_dir / f"{stem}_{label}_{H}x{W}_{IMAGE_DPI}dpi.png")
+            save_external_phase_png(array, title, output_dir / f"{stem}_{label}_colorbar_{IMAGE_DPI}dpi.png")
+
+    # Always display the external unwrapping figure directly in Jupyter.
+    figure, axes = plt.subplots(1, len(items), figsize=(5.2 * len(items), 4.6), squeeze=False)
+    axes = axes.ravel()
+    for axis, (array, title) in zip(axes, items):
+        handle = axis.imshow(array, cmap="gray", origin="upper")
+        axis.set_title(title)
+        axis.set_xlabel("Pixel column")
+        axis.set_ylabel("Pixel row")
+        figure.colorbar(handle, ax=axis, fraction=0.046, pad=0.04).set_label("Phase (rad)")
+    figure.tight_layout()
+    figure_path = output_dir / f"{stem}_external_result_{IMAGE_DPI}dpi.png"
+    try:
+        if SAVE_EXTERNAL_COMBINED_FIGURE:
+            save_figure_600dpi(figure, figure_path)
+        print("Displaying the external unwrapping result in the notebook...", flush=True)
+        display(figure)
+    finally:
+        plt.close(figure)
+
+    metrics_path = None
+    metrics_csv_path = None
+    if metrics is not None:
+        print("Calculating and displaying the nine external-image metrics...", flush=True)
+        print("\n" + "=" * 84)
+        print("NINE METRICS FOR THE SELECTED EXTERNAL WRAPPED-PHASE MAP")
+        print("=" * 84)
+        print(f"External wrapped map: {source_path}")
+        print(f"Number of pixels: {wrapped.size}")
+        print(f"MAE : {metrics['MAE_rad']:.8f} rad")
+        print(f"RMSE: {metrics['RMSE_rad']:.8f} rad")
+        print(f"SSIM (7x7 Gaussian window): {metrics['SSIM_7x7_Gaussian']:.8f}")
+        print(f"PR : {metrics['PR_rad']:.8f} rad")
+        print(f"WCA : {metrics['WCA']:.8f} ({100.0 * metrics['WCA']:.4f}%)")
+        print(f"OFA : {metrics['OFA']:.8f} ({100.0 * metrics['OFA']:.4f}%)")
+        print(f"Maximum phase error: {metrics['Maximum_phase_error_rad']:.8f} rad")
+        print(f"Minimum phase error: {metrics['Minimum_phase_error_rad']:.8f} rad")
+        print(f"P95 absolute phase error: {metrics['P95_absolute_phase_error_rad']:.8f} rad")
+        print("=" * 84)
+
+        metrics_path = output_dir / f"{stem}_nine_metrics.txt"
+        with open(metrics_path, "w", encoding="utf-8") as file:
+            file.write("NINE METRICS FOR THE SELECTED EXTERNAL WRAPPED-PHASE MAP\n")
+            file.write(f"External wrapped map: {source_path}\nReference: {ground_truth_path}\n")
+            file.write(f"Number of pixels: {wrapped.size}\n")
+            file.write(f"MAE : {metrics['MAE_rad']:.8f} rad\n")
+            file.write(f"RMSE: {metrics['RMSE_rad']:.8f} rad\n")
+            file.write(f"SSIM (7x7 Gaussian window): {metrics['SSIM_7x7_Gaussian']:.8f}\n")
+            file.write(f"PR : {metrics['PR_rad']:.8f} rad\n")
+            file.write(f"WCA : {metrics['WCA']:.8f} ({100.0 * metrics['WCA']:.4f}%)\n")
+            file.write(f"OFA : {metrics['OFA']:.8f} ({100.0 * metrics['OFA']:.4f}%)\n")
+            file.write(f"Maximum phase error: {metrics['Maximum_phase_error_rad']:.8f} rad\n")
+            file.write(f"Minimum phase error: {metrics['Minimum_phase_error_rad']:.8f} rad\n")
+            file.write(f"P95 absolute phase error: {metrics['P95_absolute_phase_error_rad']:.8f} rad\n")
+
+        metrics_csv_path = output_dir / f"{stem}_nine_metrics.csv"
+        with open(metrics_csv_path, "w", newline="", encoding="utf-8") as file:
+            writer = csv.writer(file)
+            writer.writerow(["metric", "value"])
+            for name, value in metrics.items():
+                writer.writerow([name, f"{value:.10f}"])
+        print("External nine-metric text file:", metrics_path.resolve())
+        print("External nine-metric CSV file:", metrics_csv_path.resolve())
+    else:
+        print("\nPredicted external unwrapped phase is displayed above.")
+        print(
+            "The nine reference-based metrics were not calculated because no external "
+            "unwrapped ground truth was provided."
+        )
+        print("MAE, RMSE, SSIM, PR, WCA, OFA, extrema, and P95 require ground truth.")
+
+        metric_keys = ("MAE_rad", "RMSE_rad", "SSIM_7x7_Gaussian", "PR_rad", "WCA", "OFA",
+                       "Maximum_phase_error_rad", "Minimum_phase_error_rad", "P95_absolute_phase_error_rad")
+        status = "N/A: matching unwrapped reference was not supplied."
+        with (output_dir / f"{stem}_nine_metrics.csv").open("w", newline="", encoding="utf-8") as file:
+            writer = csv.writer(file)
+            writer.writerow(["metric", "value"])
+            writer.writerows((key, "N/A") for key in metric_keys)
+        (output_dir / f"{stem}_nine_metrics.txt").write_text(
+            f"External wrapped map: {source_path}\n{status}\n" +
+            "".join(f"{key}: N/A\n" for key in metric_keys), encoding="utf-8")
+    manifest_path = output_dir / "saved_external_outputs.txt"
+    with manifest_path.open("w", encoding="utf-8") as file:
+        file.write(f"wrapped_source={source_path}\nreference_source={ground_truth_path}\n")
+        file.write(f"checkpoint={BEST_MODEL_PATH}\n")
+        file.write(f"offset={'zero mean' if ground_truth is None else 'one constant fitted to reference'}\n")
+        for path in sorted(output_dir.iterdir()):
+            if path != manifest_path and path.is_file() and path.stat().st_size:
+                file.write(f"output={path.name}\n")
+    print("External outputs saved to:", output_dir)
+    return prediction, metrics
+
+with open(RESULTS_DIR/"results_summary.txt","w",encoding="utf-8") as file:
+    file.write("Cosine/sine two-channel input, one-output five-level U-Net experiment\n")
+    file.write(f"Input channels=2 (cosine and sine of one wrapped map)\nOutput channels=1\nBest epoch={checkpoint['epoch']}\n")
+    file.write(f"Model={BEST_MODEL_PATH}\nMetrics={METRICS_DIR}\nFigures={FIGURES_DIR}\n")
+    file.write(f"Dataset root={DATASET_ROOT}\nSubset seed={DATA_SUBSET_SEED}\n")
+    file.write(f"Training={TRAIN_SAMPLES}; simulated validation={VAL_SAMPLES}; real test={TEST_SAMPLES}\n")
+    file.write(f"Added noise=False\nPNG DPI={IMAGE_DPI}\nRepeated external inference={ASK_FOR_EXTERNAL_WRAPPED_PHASE}\n")
+
+print("Training and internal evaluation results saved to:", RESULTS_DIR.resolve())
+
+
+# ============ REPEATED EXTERNAL 256x256 PHASE UNWRAPPING ============
+def matching_dlpu_reference(path):
+    path = Path(path)
+    if path.suffix.lower() != ".mat":
+        return None
+    for wrapped_folder, absolute_folder in SPLIT_FOLDERS.values():
+        if path.parent.name.lower() == wrapped_folder.lower():
+            candidate = path.parent.parent / absolute_folder / path.name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def ask_yes_no(prompt):
+    """Ask a yes/no question until the user enters a valid response."""
+    while True:
+        try:
+            answer = input(prompt).strip().lower()
+        except EOFError:
+            return False
+        if answer in {"yes", "y"}:
+            return True
+        if answer in {"no", "n"}:
+            return False
+        print("Please type yes or no.")
+
+print("\n" + "=" * 84)
+print("REPEATED UNWRAPPING OF EXTERNAL 256x256 WRAPPED PHASE MAPS")
+print("=" * 84)
+processed_external_phase_maps = 0
+if ASK_FOR_EXTERNAL_WRAPPED_PHASE:
+    while ask_yes_no("Would you like to unwrap an external wrapped phase map? (yes/no): "):
+        print("You selected yes. A navigation window will now open. If the window is not visible, check the taskbar or press Alt+Tab.", flush=True)
+        selected_external_file = choose_phase_file(
+            "Select an external 256x256 wrapped phase map"
+        )
+        if selected_external_file is None:
+            print("No external wrapped-phase file selected. You may try again.")
+            continue
+        selected_external_file = selected_external_file.resolve()
+        if not selected_external_file.is_file():
+            print(f"The selected external path is not a valid file: {selected_external_file}")
+            continue
+
+        external_ground_truth = None
+        external_ground_truth_file = None
+        candidate = matching_dlpu_reference(selected_external_file)
+        if candidate is not None and ask_yes_no(f"Use matching reference {candidate}? (yes/no): "):
+            try:
+                external_ground_truth = load_phase_file(candidate, wrap_input=False)
+                external_ground_truth_file = candidate
+            except (ValueError, TypeError, OSError, RuntimeError) as error:
+                print(f"Matching reference could not be loaded: {error}")
+        if external_ground_truth is None and ask_yes_no(
+            "Would you like to provide external ground truth so the nine metrics can be calculated? (yes/no): "
+        ):
+            external_ground_truth_file = choose_phase_file(
+                "Select the external 256x256 unwrapped ground-truth phase map"
+            )
+            if external_ground_truth_file is None:
+                print("No ground-truth file selected. Continuing without ground truth.")
+            elif not external_ground_truth_file.is_file():
+                print("The ground-truth path is invalid. Continuing without ground truth.")
+                external_ground_truth_file = None
+            else:
+                try:
+                    external_ground_truth = load_phase_file(
+                        external_ground_truth_file, wrap_input=False
+                    )
+                except Exception as error:
+                    print(f"Ground truth could not be loaded: {error}")
+                    print("Continuing without ground truth.")
+                    external_ground_truth = None
+                    external_ground_truth_file = None
+
+        if external_ground_truth is None:
+            print(
+                "Ground truth was not supplied. The unwrapped map will be shown, "
+                "but the nine reference-based metrics cannot be calculated."
+            )
+        try:
+            selected_external_wrapped = load_phase_file(
+                selected_external_file, wrap_input=True
+            )
+            external_prediction, external_metrics = unwrap_selected_external_phase(
+                wrapped=selected_external_wrapped,
+                source_path=selected_external_file,
+                ground_truth=external_ground_truth,
+                ground_truth_path=external_ground_truth_file,
+            )
+            processed_external_phase_maps += 1
+            print("External wrapped-phase map:", selected_external_file)
+            print("Unwrapped prediction shape:", external_prediction.shape)
+        except Exception as error:
+            print(f"The selected external wrapped phase map could not be processed: {error}")
+        print("\nYou may now unwrap another external 256x256 wrapped phase map.")
+
+print("\nNo further external wrapped phase maps were requested.")
+print(f"Number of external phase maps unwrapped successfully: {processed_external_phase_maps}")
+print("The program will terminate.")
