@@ -6,7 +6,8 @@ The Root Mean Square Error (RMSE) values reported for different phase-unwrapping
 RMSE Benchmark Results in Ascending Order  
 Flynn, RMSE 2.68 rad    
 
-Deep learning algorithms ...   
+Deep learning phase unwrapping algorithms below are evaluated using InSAR PUDL dataset. Thirty thousand synthetic images are used for training, one thousand synthetic images are used for validation, and one hundred real images are used for testing. The RMSE values below are determined using the 100 real images  
+
 Baseline UNet, RMSE = 6.26 posted in this repository  
 MoDL-MBPU, RMSE = 6.81  
 ResUCTransNet, RMSE = 8.863  
